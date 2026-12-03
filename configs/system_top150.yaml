@@ -316,7 +316,10 @@ port:
   # book, still used when book: shared.
   book: buckets                        # buckets | shared
   bucket_unit: 10000                   # USD per pot at the start
-  bucket_start: "2026-10-02"           # first decision close of the live pots
+  bucket_start: null                   # first decision close of the live pots; null =
+                                       #   the first predict close after a reset (live
+                                       #   book restarted from scratch 2026-12-03; then
+                                       #   frozen by bucket_signals.parquet)
   bucket_q: 0.90                       # own-history percentile to enter
   bucket_window: 252                   # sessions of own history
   bucket_min_periods: 126
