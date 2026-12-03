@@ -51,8 +51,26 @@ case "$JOB" in test|market|stage1|stage2|stage3|predict|exp) ;; *)
 DC="${RUNPOD_DATACENTER:-EU-RO-1}"
 CPU_IMAGE="${RUNPOD_IMAGE:-python:3.11-slim}"
 GPU_IMAGE="${RUNPOD_GPU_IMAGE:-runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04}"
-FLAVORS="${RUNPOD_CPU_FLAVORS:-[\"cpu3c\",\"cpu3g\",\"cpu3m\",\"cpu5c\",\"cpu5g\",\"cpu5m\"]}"
-GPU_TYPES="${RUNPOD_GPU_TYPES:-[\"NVIDIA GeForce RTX 4090\",\"NVIDIA RTX A5000\",\"NVIDIA A40\"]}"
+# RunPod REST API. v1 (rest.runpod.io/v1) was retired 2026-11-15 and its hostname stopped
+# resolving, so every create and pod listing failed "Could not resolve host". v2 is the same
+# Bearer key on a different host, with a different create body (see build_payload below).
+RUNPOD_API="https://api.runpod.io/v2"
+# v1 took a list of CPU flavors / GPU types and rented whichever was free; v2's `cpu.id` and
+# `gpu.id` name ONE, so the create loop below walks these lists itself. Both env overrides may
+# still be the old JSON-array form (["cpu3c","cpu5c"]); they are reduced to '|'-separated lists.
+FLAVORS="${RUNPOD_CPU_FLAVORS:-cpu3c|cpu3g|cpu3m|cpu5c|cpu5g|cpu5m}"
+GPU_TYPES="${RUNPOD_GPU_TYPES:-NVIDIA GeForce RTX 4090|NVIDIA RTX A5000|NVIDIA A40}"
+to_list() { printf '%s' "$1" | python3 -c '
+import json, re, sys
+s = sys.stdin.read().strip()
+try:
+    v = json.loads(s)
+    items = v if isinstance(v, list) else [v]
+except Exception:
+    items = re.split(r"[|,]", s) if ("|" in s or "," in s) else s.split()
+print("|".join(str(x).strip() for x in items if str(x).strip()))'; }
+FLAVORS="$(to_list "$FLAVORS")"
+GPU_TYPES="$(to_list "$GPU_TYPES")"
 VCPU="${RUNPOD_VCPU:-8}"        # stage1/market hold multi-GB panels: 8 vCPU -> 16 GB
 # Container disk is host-local scratch; all data lives on the network volume, so this only
 # holds the image + pip deps (~2 GB). It is a real placement constraint: EU-RO-1 refused
@@ -76,7 +94,7 @@ PIP_GPU="pandas pyarrow numpy PyYAML scipy lightgbm scikit-learn optuna pytest t
 # gives its own pods on the same account and volume — so this check SKIPped on
 # the sibling's pods and killpod.sh deleted them. Exact match on the parsed name.
 POD_NAME="top150-predict-${JOB}"
-RUNNING=$(curl -sS --max-time 30 https://rest.runpod.io/v1/pods \
+RUNNING=$(curl -sS --max-time 30 "$RUNPOD_API/pods" \
   -H "Authorization: Bearer ${RUNPOD_API_KEY}" 2>/dev/null) || RUNNING=""
 if printf '%s' "$RUNNING" | POD_NAME="$POD_NAME" python3 -c '
 import json, os, sys
@@ -168,49 +186,41 @@ for _v in $RETIRED_VOLUMES; do
 done
 BOOTSTRAP_ON_POD="$VOL_RESULTS/code/predict/bootstrap.sh"
 
-if [ "$JOB" = "stage2" ]; then
-  PAYLOAD=$(cat <<JSON
-{
-  "name": "${POD_NAME}",
-  "computeType": "GPU",
-  "cloudType": "SECURE",
-  "gpuCount": 1,
-  "gpuTypeIds": ${GPU_TYPES},
-  "imageName": "${GPU_IMAGE}",
-  "networkVolumeId": "${RUNPOD_VOLUME_ID}",
-  "containerDiskInGb": ${RUNPOD_CONTAINER_DISK_GB:-40},
-  "volumeMountPath": "/workspace",
-  "dataCenterIds": ["${DC}"],
-  "dockerStartCmd": ["bash", "${BOOTSTRAP_ON_POD}"],
-  "env": { "PIP_PACKAGES": "${PIP_GPU}", ${ENV_COMMON} }
-}
-JSON
-)
-else
-  # Same body for CPU and for the GPU fallback — only the compute stanza differs.
-  build_cpu_payload() {   # $1: "" for CPU, else a gpuTypeId
-    local COMPUTE
-    if [ -z "$1" ]; then
-      COMPUTE="\"computeType\": \"CPU\", \"vcpuCount\": ${VCPU}, \"cpuFlavorIds\": ${FLAVORS}"
-    else
-      COMPUTE="\"computeType\": \"GPU\", \"gpuCount\": 1, \"gpuTypeIds\": [\"$1\"]"
-    fi
-    cat <<JSON
+# REST v2 create body: exactly one of `cpu`/`gpu`; the volume goes in mounts.network; v1's
+# dockerStartCmd is `cmd` (neither image's ENTRYPOINT matters: it is the whole command).
+# v2 rejects unknown fields with 422, so nothing v1-only may ride along here.
+# stage2 runs the PyTorch image on a GPU; every other job runs the CPU image + CPU pip set,
+# on a CPU flavor or — the capacity fallback — on a GPU host bought purely for the slot.
+build_payload() {   # $1: "cpu" or "gpu"  $2: CPU flavor id or GPU type id
+  local COMPUTE IMAGE DISK PIP
+  if [ "$1" = "cpu" ]; then
+    COMPUTE="\"cpu\": {\"id\": \"$2\", \"vcpuCount\": ${VCPU}}"
+  else
+    COMPUTE="\"gpu\": {\"id\": \"$2\", \"count\": 1}"
+  fi
+  if [ "$JOB" = "stage2" ]; then
+    IMAGE="$GPU_IMAGE"; DISK="${RUNPOD_CONTAINER_DISK_GB:-40}"; PIP="$PIP_GPU"
+  else
+    IMAGE="$CPU_IMAGE"; DISK="$CPU_DISK"; PIP="$PIP_CPU"
+  fi
+  cat <<JSON
 {
   "name": "${POD_NAME}",
   ${COMPUTE},
-  "cloudType": "SECURE",
-  "imageName": "${CPU_IMAGE}",
-  "networkVolumeId": "${RUNPOD_VOLUME_ID}",
-  "containerDiskInGb": ${CPU_DISK},
-  "volumeMountPath": "/workspace",
+  "cloud": "SECURE",
+  "image": "${IMAGE}",
+  "mounts": {"network": [{"volumeId": "${RUNPOD_VOLUME_ID}", "path": "/workspace"}]},
+  "disk": ${DISK},
   "dataCenterIds": ["${DC}"],
-  "dockerStartCmd": ["bash", "${BOOTSTRAP_ON_POD}"],
-  "env": { "PIP_PACKAGES": "${PIP_CPU}", ${ENV_COMMON} }
+  "cmd": ["bash", "${BOOTSTRAP_ON_POD}"],
+  "env": { "PIP_PACKAGES": "${PIP}", ${ENV_COMMON} }
 }
 JSON
-  }
-  PAYLOAD=$(build_cpu_payload "")
+}
+if [ "$JOB" = "stage2" ]; then
+  PAYLOAD=$(build_payload gpu "${GPU_TYPES%%|*}")
+else
+  PAYLOAD=$(build_payload cpu "${FLAVORS%%|*}")
 fi
 
 # The payload must be valid JSON — a stray quote in a secret would otherwise
@@ -239,34 +249,51 @@ res_s3 cp "$REPO_ROOT/scripts/pod_bootstrap_predict.sh" code/predict/bootstrap.s
 rm -f "$TMP_TGZ"
 
 echo "Creating ${JOB} pod in ${DC} ..."
-post_create() {
-  RESP=$(curl -sS -w $'\n%{http_code}' -X POST https://rest.runpod.io/v1/pods \
+# v2 status codes (POST /v2/pods): 201 placed; 400 = this combination could not be placed
+# (try the next candidate); 422 = the body breaks the contract (never retry); 401/403/409 =
+# key, permission or account-limit problems that no other flavor or GPU will fix; 000 = the
+# request never reached RunPod (DNS/network).
+post_create() {   # $1: "cpu"|"gpu"  $2: flavor id or GPU type id
+  PAYLOAD=$(build_payload "$1" "$2")
+  RESP=$(curl -sS -w $'\n%{http_code}' -X POST "$RUNPOD_API/pods" \
     -H "Authorization: Bearer ${RUNPOD_API_KEY}" -H 'Content-Type: application/json' \
-    -d "$PAYLOAD")
+    -d "$PAYLOAD") || true
   CODE=$(printf '%s' "$RESP" | tail -n1); BODY=$(printf '%s' "$RESP" | sed '$d')
-  [ "$CODE" = "200" ] || [ "$CODE" = "201" ]
+  [ -n "$CODE" ] || CODE="000"
+  [ "$CODE" = "201" ] || [ "$CODE" = "200" ]
 }
-if [ "$JOB" = "stage2" ]; then PLACED_ON="GPU (stage2 native)"; else PLACED_ON="CPU ${VCPU}vCPU"; fi
-if ! post_create; then
+try_list() {   # $1: "cpu"|"gpu"  $2: '|'-separated candidates. Stops on anything but a 400.
+  local OLDIFS="$IFS" C
+  IFS='|'
+  for C in $2; do
+    IFS="$OLDIFS"; [ -n "$C" ] || { IFS='|'; continue; }
+    if post_create "$1" "$C"; then PLACED_ON="$(printf '%s' "$1" | tr a-z A-Z) $C"; IFS="$OLDIFS"; return 0; fi
+    [ "$CODE" = "400" ] || { IFS="$OLDIFS"; return 1; }
+    echo "  $C: not placeable in ${DC} (HTTP 400)" >&2
+    IFS='|'
+  done
+  IFS="$OLDIFS"; return 1
+}
+PLACED_ON=""
+if [ "$JOB" = "stage2" ]; then
+  try_list gpu "$GPU_TYPES" || true
+else
+  try_list cpu "$FLAVORS" || true
+  [ -n "$PLACED_ON" ] && PLACED_ON="$PLACED_ON ${VCPU}vCPU"
   # stage2 genuinely wants its GPU image, so the fallback applies only to the CPU jobs.
-  # Only a capacity refusal justifies it — a bad payload must still fail loudly.
-  if [ "$JOB" != "stage2" ] && [ "$GPU_FALLBACK" = "1" ] && \
-     printf '%s' "$BODY" | grep -q "no longer any instances\|no instances currently available"; then
+  # Only a capacity refusal justifies it — a bad payload or key must still fail loudly.
+  if [ -z "$PLACED_ON" ] && [ "$GPU_FALLBACK" = "1" ] && [ "$CODE" = "400" ]; then
     echo "  no CPU capacity in ${DC} — falling back to the cheapest available GPU" >&2
-    OLDIFS="$IFS"; IFS='|'
-    for G in $GPU_FALLBACK_TYPES; do
-      IFS="$OLDIFS"; [ -n "$G" ] || continue
-      echo "  trying GPU: $G" >&2
-      PAYLOAD=$(build_cpu_payload "$G")
-      if post_create; then PLACED_ON="GPU $G"; break; fi
-      IFS='|'
-    done
-    IFS="$OLDIFS"
+    try_list gpu "$GPU_FALLBACK_TYPES" || true
   fi
 fi
-if [ "$CODE" != "200" ] && [ "$CODE" != "201" ]; then
+if [ -z "$PLACED_ON" ]; then
   echo "pod create failed (HTTP $CODE):" >&2; echo "$BODY" >&2
-  [ "$GPU_FALLBACK" = "1" ] && echo "GPU fallback also found nothing free in ${DC}." >&2
+  case "$CODE" in
+    000) echo "Never reached $RUNPOD_API (DNS/network) — nothing was tried on RunPod's side." >&2 ;;
+    422) echo "RunPod rejected the request body (contract violation; see 'errors' above)." >&2 ;;
+    400) [ "$GPU_FALLBACK" = "1" ] && echo "No CPU flavor or fallback GPU was free in ${DC}." >&2 ;;
+  esac
   exit 1
 fi
 # Parse the TOP-LEVEL pod id. The old one-line sed was greedy (`.*"id"` matches the LAST

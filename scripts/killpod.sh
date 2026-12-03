@@ -20,7 +20,7 @@ MATCH="${KILL_MATCH:-top150-predict-}"
 if [ -n "${KILL_IDS:-}" ]; then
   IDS="$KILL_IDS"
 else
-  IDS=$(curl -sS --max-time 30 https://rest.runpod.io/v1/pods -H "Authorization: Bearer $RUNPOD_API_KEY" \
+  IDS=$(curl -sS --max-time 30 https://api.runpod.io/v2/pods -H "Authorization: Bearer $RUNPOD_API_KEY" \
     | MATCH="$MATCH" python3 -c '
 import json, os, sys
 d = json.load(sys.stdin)
@@ -31,7 +31,7 @@ fi
 killed=0
 for pid in $IDS; do
   code=$(curl -sS --max-time 60 -o /dev/null -w '%{http_code}' -X DELETE \
-    "https://rest.runpod.io/v1/pods/$pid" -H "Authorization: Bearer $RUNPOD_API_KEY")
+    "https://api.runpod.io/v2/pods/$pid" -H "Authorization: Bearer $RUNPOD_API_KEY")
   case "$code" in
     200|204) echo "deleted $pid -> $code"; killed=$((killed + 1)) ;;
     404)     echo "already gone $pid" ;;

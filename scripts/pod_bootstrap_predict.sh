@@ -298,7 +298,7 @@ for attempt in $(seq 1 12); do
 import os, ssl, sys, urllib.error, urllib.request as u
 pid = os.environ.get("RUNPOD_POD_ID", ""); key = os.environ.get("RUNPOD_TERMINATE_KEY", "")
 if not pid or not key: sys.exit(2)
-url = "https://rest.runpod.io/v1/pods/" + pid
+url = "https://api.runpod.io/v2/pods/" + pid
 for ctx in (None, ssl._create_unverified_context()):
     try:
         req = u.Request(url, method="DELETE"); req.add_header("Authorization", "Bearer " + key)
@@ -319,7 +319,7 @@ PY
   # second path: curl (installed above) — independent of python's SSL/cert state
   if command -v curl >/dev/null; then
     code=$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' -X DELETE \
-      "https://rest.runpod.io/v1/pods/${RUNPOD_POD_ID:-}" \
+      "https://api.runpod.io/v2/pods/${RUNPOD_POD_ID:-}" \
       -H "Authorization: Bearer ${RUNPOD_TERMINATE_KEY:-}" 2>/dev/null)
     case "$code" in 200|202|204|404) echo "terminated via curl ($code)"; exit 0 ;;
                     *) echo "terminate via curl: HTTP $code" ;; esac
